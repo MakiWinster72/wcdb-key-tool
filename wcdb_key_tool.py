@@ -82,16 +82,51 @@ def _load_openssl() -> ctypes.CDLL:
 _ssl: ctypes.CDLL | None = None
 
 
+def _configure_openssl(ssl: ctypes.CDLL) -> None:
+    """声明 EVP 函数签名。
+
+    ctypes 默认把返回值当 C int。OpenSSL 的 ctx/cipher 都是指针，若不声明
+    restype，64 位指针会被截断成 32 位，后续调用直接段错误。
+    """
+    ssl.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    ssl.EVP_CIPHER_CTX_new.argtypes = []
+    ssl.EVP_CIPHER_CTX_free.restype = None
+    ssl.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+    ssl.EVP_aes_256_cbc.restype = ctypes.c_void_p
+    ssl.EVP_aes_256_cbc.argtypes = []
+    ssl.EVP_DecryptInit_ex.restype = ctypes.c_int
+    ssl.EVP_DecryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_void_p, ctypes.c_void_p]
+    ssl.EVP_CIPHER_CTX_set_padding.restype = ctypes.c_int
+    ssl.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    ssl.EVP_DecryptUpdate.restype = ctypes.c_int
+    ssl.EVP_DecryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.POINTER(ctypes.c_int), ctypes.c_void_p,
+                                      ctypes.c_int]
+    ssl.EVP_DecryptFinal_ex.restype = ctypes.c_int
+    ssl.EVP_DecryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.POINTER(ctypes.c_int)]
+
+
 def _get_ssl() -> ctypes.CDLL:
     global _ssl
     if _ssl is None:
         _ssl = _load_openssl()
+        _configure_openssl(_ssl)
     return _ssl
 
 
 def aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     """AES-256-CBC 解密，使用 OpenSSL EVP via ctypes。"""
+    if len(key) != KEY_SZ or len(iv) != IV_SZ:
+        raise ValueError(f"key/iv 长度错误: key={len(key)}, iv={len(iv)}")
+    if len(data) % IV_SZ:
+        raise ValueError(f"密文长度不是 {IV_SZ} 的整数倍: {len(data)}")
+
     ssl = _get_ssl()
+    key_buf = (ctypes.c_ubyte * len(key)).from_buffer_copy(key)
+    iv_buf = (ctypes.c_ubyte * len(iv)).from_buffer_copy(iv)
+    data_buf = ctypes.create_string_buffer(data, len(data))
 
     # EVP_CIPHER_CTX_new
     ctx = ssl.EVP_CIPHER_CTX_new()
@@ -104,28 +139,28 @@ def aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
             raise RuntimeError("EVP_aes_256_cbc 失败")
 
         # EVP_DecryptInit_ex
-        ret = ssl.EVP_DecryptInit_ex(ctx, cipher, None,
-                                     (ctypes.c_ubyte * 32)(*key),
-                                     (ctypes.c_ubyte * 16)(*iv))
+        ret = ssl.EVP_DecryptInit_ex(ctx, cipher, None, key_buf, iv_buf)
         if ret != 1:
             raise RuntimeError("EVP_DecryptInit_ex 失败")
 
         # 关闭 padding（SQLCipher 自管 padding）
-        ssl.EVP_CIPHER_CTX_set_padding(ctx, 0)
+        if ssl.EVP_CIPHER_CTX_set_padding(ctx, 0) != 1:
+            raise RuntimeError("EVP_CIPHER_CTX_set_padding 失败")
 
-        out_buf = ctypes.create_string_buffer(len(data) + 32)
+        out_buf = ctypes.create_string_buffer(len(data) + IV_SZ)
         out_len = ctypes.c_int(0)
 
         ret = ssl.EVP_DecryptUpdate(ctx, out_buf, ctypes.byref(out_len),
-                                    ctypes.c_char_p(data), len(data))
+                                    data_buf, len(data))
         if ret != 1:
             raise RuntimeError("EVP_DecryptUpdate 失败")
 
-        final_buf = ctypes.create_string_buffer(32)
+        final_buf = ctypes.create_string_buffer(IV_SZ)
         final_len = ctypes.c_int(0)
-        ssl.EVP_DecryptFinal_ex(ctx, final_buf, ctypes.byref(final_len))
+        if ssl.EVP_DecryptFinal_ex(ctx, final_buf, ctypes.byref(final_len)) != 1:
+            raise RuntimeError("EVP_DecryptFinal_ex 失败")
 
-        return out_buf.raw[: out_len.value + final_len.value]
+        return out_buf.raw[: out_len.value] + final_buf.raw[: final_len.value]
     finally:
         ssl.EVP_CIPHER_CTX_free(ctx)
 
@@ -351,6 +386,7 @@ def find_runtime_base(pid: int, binary_path: str | pathlib.Path) -> int:
 
 _GDB_SCRIPT_TEMPLATE = textwrap.dedent("""\
     set pagination off
+    set confirm off
     attach {pid}
     python
     import gdb
@@ -358,37 +394,47 @@ _GDB_SCRIPT_TEMPLATE = textwrap.dedent("""\
     class CaptureBreakpoint(gdb.Breakpoint):
         def stop(self):
             try:
+                rdi = int(gdb.parse_and_eval("$rdi"))
                 rsi = int(gdb.parse_and_eval("$rsi"))
                 rdx = int(gdb.parse_and_eval("$rdx"))
-                # 方法 1: wxchat-export 方式（rsi=key_ptr, rdx=key_len=32）
-                if rsi and rdx == 32:
-                    raw = gdb.selected_inferior().read_memory(rsi, 32).tobytes()
-                    print("WECHAT_PASSPHRASE=" + raw.hex())
-                    gdb.execute("detach")
-                    gdb.execute("quit")
-                    return True
-                # 方法 2: kkocdko 方式（rsi 指向结构体，key 在 *(rsi+8)，size 在 rsi+16）
-                if rsi:
-                    import struct as _struct
-                    try:
-                        size_val = int(gdb.parse_and_eval("*(unsigned long long*)($rsi+16)"))
-                        if size_val == 32:
-                            key_ptr = int(gdb.parse_and_eval("*(unsigned long long*)($rsi+8)"))
-                            if key_ptr:
-                                raw = gdb.selected_inferior().read_memory(key_ptr, 32).tobytes()
-                                print("WECHAT_PASSPHRASE=" + raw.hex())
-                                gdb.execute("detach")
-                                gdb.execute("quit")
-                                return True
-                    except:
-                        pass
+                rcx = int(gdb.parse_and_eval("$rcx"))
             except Exception as e:
-                print("CAPTURE_ERROR=" + str(e))
+                print("CAPTURE_ERROR=读取寄存器失败: " + str(e), flush=True)
+                return False
+
+            print("BREAKPOINT_HIT rdi=0x%X rsi=0x%X rdx=0x%X rcx=0x%X"
+                  % (rdi, rsi, rdx, rcx), flush=True)
+
+            # 方法 1（kkocdko）: rsi 指向 UnsafeData 结构体，
+            # data 指针在 *(rsi+8)，size 在 *(rsi+16)。
+            if rsi:
+                try:
+                    key_ptr = int(gdb.parse_and_eval("*(unsigned long long*)($rsi+8)"))
+                    size = int(gdb.parse_and_eval("*(unsigned long long*)($rsi+16)"))
+                    print("RSI_STRUCT data=0x%X size=%d" % (key_ptr, size), flush=True)
+                    if size == 32 and key_ptr:
+                        raw = gdb.selected_inferior().read_memory(key_ptr, 32).tobytes()
+                        print("WECHAT_PASSPHRASE=" + raw.hex(), flush=True)
+                        return True
+                except Exception as e:
+                    print("CAPTURE_ERROR=读取结构体失败: " + str(e), flush=True)
+
+            # 方法 2（wxchat-export）: rsi=key_ptr, rdx=key_len=32
+            if rsi and rdx == 32:
+                try:
+                    raw = gdb.selected_inferior().read_memory(rsi, 32).tobytes()
+                    print("WECHAT_PASSPHRASE=" + raw.hex(), flush=True)
+                    return True
+                except Exception as e:
+                    print("CAPTURE_ERROR=直接读取失败: " + str(e), flush=True)
+
             return False
 
     CaptureBreakpoint("*{breakpoint_addr:#x}")
+    print("BREAKPOINT_SET {breakpoint_addr:#x}", flush=True)
     end
     continue
+    detach
     quit
 """)
 
@@ -466,7 +512,31 @@ def _cleanup_tracer(pid: int) -> None:
         pass
 
 
-def capture_passphrase(pid: int | None = None, timeout: int = 120) -> str:
+def _extract_passphrase(text: str) -> str | None:
+    """从 GDB 输出中提取 passphrase。"""
+    match = re.search(r"WECHAT_PASSPHRASE=([0-9a-fA-F]{64})", text)
+    return match.group(1).lower() if match else None
+
+
+def _gdb_diagnostics(text: str) -> str:
+    """截取 GDB 输出中的关键诊断行，便于定位断点为何未命中。"""
+    keywords = (
+        "BREAKPOINT_SET",
+        "BREAKPOINT_HIT",
+        "RSI_STRUCT",
+        "CAPTURE_ERROR",
+        "ptrace",
+        "Operation not permitted",
+        "Error",
+        "error",
+    )
+    lines = [line for line in text.splitlines() if any(k in line for k in keywords)]
+    if not lines:
+        lines = text.splitlines()[-15:]
+    return "\n".join(lines[-40:])
+
+
+def capture_passphrase(pid: int | None = None, timeout: int = 300) -> str:
     """通过 GDB 断点捕获微信数据库 passphrase。
 
     需要用户在微信中退出登录并重新登录来触发断点。
@@ -512,13 +582,29 @@ def capture_passphrase(pid: int | None = None, timeout: int = 120) -> str:
                 text=True,
                 timeout=timeout,
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             _cleanup_tracer(pid)
+            partial = ""
+            for stream in (exc.stdout, exc.stderr):
+                if isinstance(stream, bytes):
+                    stream = stream.decode("utf-8", errors="replace")
+                if stream:
+                    partial += stream
+            passphrase = _extract_passphrase(partial)
+            if passphrase:
+                logger.info("passphrase 捕获成功（超时前已命中断点）")
+                return passphrase
+            diagnostics = _gdb_diagnostics(partial)
             raise CaptureError(
-                f"等待 {timeout} 秒后超时。请确保在微信中退出登录并重新登录。"
-            )
+                f"等待 {timeout} 秒后超时。请确保在微信中退出登录并重新登录。\n"
+                f"--- GDB 诊断 ---\n{diagnostics or '(无输出：GDB 可能未成功附加)'}"
+            ) from exc
 
     combined = proc.stdout + "\n" + proc.stderr
+    passphrase = _extract_passphrase(combined)
+    if passphrase:
+        logger.info("passphrase 捕获成功")
+        return passphrase
 
     if "Operation not permitted" in combined or "ptrace" in combined.lower():
         raise CaptureError(
@@ -526,17 +612,14 @@ def capture_passphrase(pid: int | None = None, timeout: int = 120) -> str:
             "或执行: echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope"
         )
 
-    match = re.search(r"WECHAT_PASSPHRASE=([0-9a-fA-F]{64})", combined)
-    if match:
-        passphrase = match.group(1).lower()
-        logger.info("passphrase 捕获成功")
-        return passphrase
-
     error_match = re.search(r"CAPTURE_ERROR=(.*)", combined)
     if error_match:
         raise CaptureError(f"捕获时出错: {error_match.group(1)}")
 
-    raise CaptureError("未能捕获 passphrase，断点可能未触发。请确保重新登录了微信。")
+    raise CaptureError(
+        "未能捕获 passphrase，断点可能未触发。请确保重新登录了微信。\n"
+        f"--- GDB 诊断 ---\n{_gdb_diagnostics(combined) or '(无输出)'}"
+    )
 
 
 def load_passphrase() -> str | None:
@@ -942,10 +1025,13 @@ def cmd_extract(args: argparse.Namespace) -> None:
     _print("  需要捕获新的 passphrase")
     _print("=" * 60)
     _print()
-    _print("请在微信中执行以下操作：")
-    _print("  1. 打开微信设置")
-    _print("  2. 退出登录（不是退出微信，是账号退出登录）")
-    _print("  3. 重新扫码/输入密码登录")
+    _print("推荐流程（最可靠）：")
+    _print("  1. 先完全退出微信，再重新启动，停留在登录界面（不要点登录）")
+    _print("  2. 另开终端运行本工具")
+    _print("  3. 在本工具等待期间扫码/输入密码登录")
+    _print()
+    _print("如果微信已经登录、不方便重启，也可以：")
+    _print("  设置 → 退出登录（账号退出，不是退出微信）→ 等待提示后重新登录")
     _print()
     _print(f"工具将等待最多 {args.timeout} 秒...")
     _print()
@@ -1021,7 +1107,7 @@ def main() -> None:
     extract_cmd.add_argument("--db-dir", help="微信 db_storage 目录（默认自动检测）")
     extract_cmd.add_argument("--output", default="all_keys.json", help="密钥输出文件（默认 all_keys.json）")
     extract_cmd.add_argument("--decrypt", action="store_true", help="提取后自动解密数据库")
-    extract_cmd.add_argument("--timeout", type=int, default=120, help="GDB 等待超时秒数（默认 120）")
+    extract_cmd.add_argument("--timeout", type=int, default=300, help="GDB 等待超时秒数（默认 300）")
 
     decrypt_cmd = sub.add_parser("decrypt", help="解密数据库（需要已有密钥文件）")
     decrypt_cmd.add_argument("--db-dir", help="微信 db_storage 目录（默认从密钥文件读取）")
