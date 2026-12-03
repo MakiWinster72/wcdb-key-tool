@@ -333,7 +333,7 @@ def _scan_memory_raw_key(db_dir: str, keys_file: str) -> dict:
 #   arm64:  x1=password, x2=passwordLen(==32)
 #   x86_64: rsi=password, rdx=passwordLen(==32)
 
-DEFAULT_TIMEOUT = 180
+DEFAULT_TIMEOUT = 300
 
 
 class CaptureError(RuntimeError):
@@ -370,6 +370,24 @@ def _parse_passphrase(out: str) -> str | None:
         if m:
             by += re.findall(r"0x([0-9a-f]{2})", m.group(1))
     return "".join(by[:32]) if len(by) >= 32 else None
+
+
+def _lldb_diagnostics(text: str) -> str:
+    """截取 LLDB 输出中的关键诊断行，便于定位断点为何未命中。"""
+    keywords = (
+        "error:",
+        "Error",
+        "Breakpoint",
+        "breakpoint",
+        "CCKeyDerivationPBKDF",
+        "Process",
+        "attach",
+        "DONE",
+    )
+    lines = [line for line in text.splitlines() if any(k in line for k in keywords)]
+    if not lines:
+        lines = text.splitlines()[-15:]
+    return "\n".join(lines[-40:])
 
 
 def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
@@ -441,7 +459,12 @@ def capture_passphrase_lldb(timeout: int = DEFAULT_TIMEOUT) -> str:
     if ph:
         logger.info("LLDB passphrase 捕获成功")
         return ph
-    raise CaptureError("未捕获到 passphrase，请确认捕获期间在微信内退出登录并重新登录")
+    diagnostics = _lldb_diagnostics(buf)
+    raise CaptureError(
+        f"等待 {timeout} 秒后仍未捕获到 passphrase。"
+        "请确认捕获期间在微信内退出登录并重新登录。\n"
+        f"--- LLDB 诊断 (PID={pid}) ---\n{diagnostics or '(无输出：lldb 可能未成功附加)'}"
+    )
 
 
 def load_passphrase() -> str | None:
@@ -748,10 +771,13 @@ def cmd_extract(args: argparse.Namespace) -> None:
     _print("  需要捕获新的 passphrase")
     _print("=" * 60)
     _print()
-    _print("请在微信中执行以下操作：")
-    _print("  1. 打开微信设置")
-    _print("  2. 退出登录（不是退出微信，是账号退出登录）")
-    _print("  3. 重新扫码/输入密码登录")
+    _print("推荐流程（最可靠）：")
+    _print("  1. 先完全退出微信，再重新启动，停留在登录界面（不要点登录）")
+    _print("  2. 另开终端运行本工具")
+    _print("  3. 在本工具等待期间扫码/输入密码登录")
+    _print()
+    _print("如果微信已经登录、不方便重启，也可以：")
+    _print("  设置 → 退出登录（账号退出，不是退出微信）→ 等待提示后重新登录")
     _print()
     _print(f"工具将等待最多 {args.timeout} 秒...")
 

@@ -578,7 +578,7 @@ def _scan_memory_raw_key(db_dir: str, keys_file: str) -> dict:
 #   4. 下面 _parse_db_output() 解析 cdb.exe `db` 命令输出的正则，没有
 #      真实输出样本校对过，格式很可能对不上，需要用真实输出调整
 
-DEFAULT_CDB_TIMEOUT = 180
+DEFAULT_CDB_TIMEOUT = 300
 
 
 class ExperimentalCaptureError(RuntimeError):
@@ -622,6 +622,27 @@ def _parse_db_output(text: str) -> str | None:
         if m:
             hex_bytes += re.findall(r"[0-9a-f]{2}", m.group(1))
     return "".join(hex_bytes[:32]).lower() if len(hex_bytes) >= 32 else None
+
+
+def _cdb_diagnostics(text: str) -> str:
+    """截取 cdb 输出中的关键诊断行，便于定位断点为何未命中。"""
+    keywords = (
+        "error",
+        "Error",
+        "ERROR",
+        "Breakpoint",
+        "breakpoint",
+        "Unable",
+        "Couldn't",
+        "Cannot",
+        "WCDB_PASSPHRASE",
+        "bcrypt",
+        "BCrypt",
+    )
+    lines = [line for line in text.splitlines() if any(k in line for k in keywords)]
+    if not lines:
+        lines = text.splitlines()[-15:]
+    return "\n".join(lines[-40:])
 
 
 def capture_passphrase_experimental(pid: int | None = None, timeout: int = DEFAULT_CDB_TIMEOUT) -> str:
@@ -679,9 +700,11 @@ def capture_passphrase_experimental(pid: int | None = None, timeout: int = DEFAU
                 pass
 
     if "WCDB_PASSPHRASE_BEGIN" not in buf:
+        diagnostics = _cdb_diagnostics(buf)
         raise ExperimentalCaptureError(
             "超时未命中断点。可能是本猜测方案的假设不成立（微信没有调用"
-            "BCryptDeriveKeyPBKDF2），也可能只是没有在捕获期间重新登录微信。"
+            "BCryptDeriveKeyPBKDF2），也可能只是没有在捕获期间重新登录微信。\n"
+            f"--- cdb 诊断 (PID={pid}) ---\n{diagnostics or '(无输出：cdb 可能未成功附加)'}"
         )
 
     segment = buf.split("WCDB_PASSPHRASE_BEGIN", 1)[1].split("WCDB_PASSPHRASE_END", 1)[0]
@@ -970,7 +993,12 @@ def cmd_capture_experimental(args: argparse.Namespace) -> None:
     _print("! 这是研究性备用方案，默认不影响 extract !")
     _print("!" * 60)
     _print()
-    _print("请在捕获期间于微信中执行：设置 -> 退出登录 -> 重新登录")
+    _print("推荐流程（最可靠）：")
+    _print("  1. 先完全退出微信，再重新启动，停留在登录界面（不要点登录）")
+    _print("  2. 另开终端运行本工具")
+    _print("  3. 在本工具等待期间扫码/输入密码登录")
+    _print()
+    _print("如果微信已经登录、不方便重启，也可以：设置 -> 退出登录 -> 重新登录")
     _print(f"工具将等待最多 {args.timeout} 秒...")
     try:
         passphrase_hex = capture_passphrase_experimental(pid=args.pid, timeout=args.timeout)
