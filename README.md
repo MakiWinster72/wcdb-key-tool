@@ -46,6 +46,12 @@ sudo python3 wcdb_key_tool.py extract --decrypt --timeout 600
 | `all_keys.json` | 每个数据库的密钥 |
 | `decrypted/` | 解密后的明文 SQLite 数据库 |
 
+因为提取过程用了 `sudo`，输出文件默认属于 root。把属主改回当前用户，后续才能用普通用户更新和读取：
+
+```bash
+sudo chown -R "$USER:$USER" all_keys.json decrypted
+```
+
 首次提取成功后，passphrase 会缓存在 `/root/.wcdb-key-tool/wechat-passphrase.json`（因为用 sudo 运行），以后提取不必再重新登录。
 
 ## 继续更新数据
@@ -71,7 +77,10 @@ python3 wcdb_key_tool.py decrypt
 
 ```bash
 sudo python3 wcdb_key_tool.py extract --decrypt
+sudo chown -R "$USER:$USER" all_keys.json decrypted
 ```
+
+如果新增了数据库（例如 `message_2.db`），原有的 `all_keys.json` 会缺少它们的密钥；重新跑一次 `extract` 会用已保存的 passphrase 补派生，不需要重新登录。
 
 > 建议每次都先退出微信再解密。微信运行期间有未合并的 `-wal` 文件，直接解密可能缺少最近的记录；正常退出时 WCDB 会把 WAL checkpoint 回主库，快照更完整。
 
