@@ -311,7 +311,17 @@ def find_hook_offset(binary_path: str | pathlib.Path) -> int:
 
 
 def find_runtime_base(pid: int, binary_path: str | pathlib.Path) -> int:
-    """从 /proc/{pid}/maps 找到微信二进制的运行时基址。"""
+    """从 /proc/{pid}/maps 找到微信二进制的运行时加载基址。
+
+    微信主程序是 PIE。ELF 节表里的虚拟地址（如 find_hook_offset 返回的
+    hook offset，对应 .text 节地址）相对的是**整文件加载基址**——即文件中
+    偏移为 0 的那一段（通常是权限最低的 r--p 首映射），而不是第一个 r-xp
+    代码段。若取了 r-xp 段起始当基址，其文件偏移 ≠ 0，base + hook_va 会
+    落在不可访问或错误的地址，断点插不进去或插错位置，导致捕获超时。
+
+    因此这里收集该二进制**全部**映射的 start，取最小值（即首映射、文件
+    偏移 0 的加载点）作为基址。
+    """
     binary_path = pathlib.Path(binary_path)
     binary_name = binary_path.name
     maps_path = pathlib.Path(f"/proc/{pid}/maps")
@@ -320,21 +330,19 @@ def find_runtime_base(pid: int, binary_path: str | pathlib.Path) -> int:
     except OSError as exc:
         raise RuntimeError(f"无法读取 /proc/{pid}/maps: {exc}") from exc
 
+    bases: list[int] = []
     for line in maps_text.splitlines():
         parts = line.split()
         if len(parts) < 6:
             continue
         if not parts[5].endswith("/" + binary_name):
             continue
-        if "r" in parts[1] and "x" in parts[1]:
-            return int(parts[0].split("-")[0], 16)
+        bases.append(int(parts[0].split("-")[0], 16))
 
-    for line in maps_text.splitlines():
-        parts = line.split()
-        if len(parts) >= 6 and parts[5].endswith("/" + binary_name):
-            return int(parts[0].split("-")[0], 16)
+    if not bases:
+        raise RuntimeError(f"未找到 {binary_name} 的内存映射基址 (PID={pid})")
 
-    raise RuntimeError(f"未找到 {binary_name} 的内存映射基址 (PID={pid})")
+    return min(bases)
 
 
 # ============================================================
